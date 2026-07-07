@@ -286,3 +286,70 @@ fn missing_projects_dir_exits_2() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn after_cursor_pages_the_session_list() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = "-home-sibin-my-works-page";
+    let cwd = "/home/sibin/my-works/page";
+    // names "aaa"/"bbb"/"ccc" so `--sort name` gives a deterministic order
+    seed(
+        root.path(),
+        dir,
+        "aaaaaaaa-0000-0000-0000-000000000001.jsonl",
+        cwd,
+        "aaa",
+    );
+    seed(
+        root.path(),
+        dir,
+        "bbbbbbbb-0000-0000-0000-000000000002.jsonl",
+        cwd,
+        "bbb",
+    );
+    seed(
+        root.path(),
+        dir,
+        "cccccccc-0000-0000-0000-000000000003.jsonl",
+        cwd,
+        "ccc",
+    );
+
+    // page 1: first 2 by name
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            cwd,
+            "--sort",
+            "name",
+            "-n",
+            "2",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("aaa"))
+        .stdout(predicate::str::contains("bbb"))
+        .stdout(predicate::str::contains("ccc").not());
+
+    // page 2: everything after the cursor (bbb's id) — just ccc
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            cwd,
+            "--sort",
+            "name",
+            "-n",
+            "2",
+            "--after",
+            "bbbbbbbb-0000-0000-0000-000000000002",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ccc"))
+        .stdout(predicate::str::contains("aaa").not())
+        .stdout(predicate::str::contains("bbb").not());
+}

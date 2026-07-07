@@ -144,12 +144,25 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    // 8. limit
+    // 8. cursor: drop everything up to and including --after, then limit — the
+    // list-level mirror of --before on --show. Keyed by id, not offset, so a
+    // session bumping to the top between pages won't dup or skip a row. Unknown
+    // id is a no-op (returns from the top), same as --before.
+    if let Some(cur) = &cli.after {
+        if let Some(i) = sessions
+            .iter()
+            .position(|s| s.session_id == *cur || s.short == *cur || s.session_id.starts_with(cur))
+        {
+            sessions.drain(..=i);
+        }
+    }
+
+    // 9. limit
     if let Some(n) = cli.limit {
         sessions.truncate(n);
     }
 
-    // 8b. cross-session message search (--grep without --show)
+    // 10. cross-session message search (--grep without --show)
     if cli.grep.is_some() {
         let mut hits: Vec<output::SessionHits> = sessions
             .par_iter()
@@ -170,7 +183,7 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    // 9. output
+    // 11. output
     if cli.json {
         println!("{}", output::render_json(&sessions)?);
     } else {

@@ -70,6 +70,10 @@ pub struct Cli {
     #[arg(short = 'n', long)]
     pub limit: Option<usize>,
 
+    /// Session-list cursor: only sessions after this id in sort order (lazy-load next page)
+    #[arg(long, value_name = "ID", conflicts_with = "show")]
+    pub after: Option<String>,
+
     /// Machine-readable JSON output
     #[arg(long)]
     pub json: bool,
