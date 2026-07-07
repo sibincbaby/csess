@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-07-07
+
+### Added
+- `--after <id>` pages the session list — a list-level cursor mirroring
+  `--before` on `--show`. It drops every session up to and including the given
+  id in the current sort order, then applies `-n`, so `csess -n 12` then
+  `csess -n 12 --after <last-id>` walks the list a page at a time. Keyed by id
+  (full or short) rather than a numeric offset, so a session bumping to the top
+  between pages never duplicates or skips a row; an unknown id is a no-op.
+  Trims output only — every file is still parsed, so accuracy is unchanged.
+
 ## [0.5.0] - 2026-06-27
 
 ### Added
