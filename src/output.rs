@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 
 /// Version of the --json contract. Bump on any breaking change to JSON shape
 /// (field rename/removal/retype). Additive fields don't require a bump.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The list `--json` payload: a version tag wrapping the session array.
 #[derive(Serialize)]
@@ -67,6 +67,12 @@ pub struct Message {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sidechain: bool,
     pub content: Value,
+    /// Raw `toolUseResult` sidecar Claude Code logs alongside a tool_result
+    /// message (`structuredPatch` for Edit/Write, `stdout`/`stderr` for Bash,
+    /// etc). Passed through verbatim so a UI can render diffs/output; only
+    /// present on tool-result-carrying user messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<Value>,
 }
 
 /// Full session object plus its messages, for `--show --json`.
@@ -151,6 +157,7 @@ fn collect_messages(
             uuid,
             sidechain,
             content,
+            tool_result: v.get("toolUseResult").cloned(),
         });
     }
     if let Some(r) = filter.role {
@@ -419,7 +426,7 @@ mod tests {
     fn json_contains_name() {
         let out = render_json(&[sample()]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["schema_version"], 2);
         assert_eq!(v["sessions"][0]["name"], "Build the thing");
     }
 

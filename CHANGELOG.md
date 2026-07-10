@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-07-10
+
+### Added
+- `--show --json` now carries the `toolUseResult` sidecar Claude Code logs
+  alongside each tool result, passed through verbatim on the message's
+  `tool_result` field. This exposes `structuredPatch` (Edit/Write diff hunks —
+  what the desktop/mobile UI renders as a colored diff with `+N -M` counts) and
+  `stdout`/`stderr`/`interrupted` (Bash), so a UI consuming csess can render
+  tool calls, file edits, and command output the way the official app does
+  rather than only flattened text. Absent on messages without a sidecar.
+
+### Changed
+- **Breaking (JSON):** `schema_version` bumped to `2`. The only change is the
+  additive `tool_result` field above; existing fields are untouched, so v1
+  consumers keep working, but the version signals the new field is available.
+
 ## [0.6.0] - 2026-07-07
 
 ### Added

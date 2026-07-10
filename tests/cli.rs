@@ -65,7 +65,7 @@ fn json_output_is_valid() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["schema_version"], 2);
     assert_eq!(v["sessions"][0]["name"], "Build the thing");
     assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
 }
@@ -107,11 +107,48 @@ fn show_json_has_messages_with_timestamps() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["schema_version"], 2);
     assert_eq!(v["session_id"], "11111111-aaaa-bbbb-cccc-dddddddddddd");
     assert_eq!(v["messages"][0]["role"], "user");
     assert_eq!(v["messages"][0]["content"], "Build the thing");
     assert_eq!(v["messages"][0]["timestamp"], "2026-06-16T01:00:00Z");
+}
+
+#[test]
+fn show_json_passes_through_tool_result_sidecar() {
+    // A tool_result user line carries a top-level `toolUseResult` sidecar
+    // (structuredPatch for Edit). csess must pass it through verbatim on the
+    // message's `tool_result` field so a UI can render the diff.
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    let line = r#"{"type":"user","cwd":"/home/sibin/my-works/demo","timestamp":"2026-06-16T01:00:00.000Z","toolUseResult":{"filePath":"/home/sibin/my-works/demo/a.txt","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":2,"lines":["-old","+new1","+new2"]}]},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_x","content":"ok"}]}}
+"#;
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        line,
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let patch = &v["messages"][0]["tool_result"]["structuredPatch"][0];
+    assert_eq!(patch["newLines"], 2);
+    assert_eq!(patch["lines"][1], "+new1");
 }
 
 #[test]
