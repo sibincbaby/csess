@@ -348,6 +348,64 @@ fn role_and_grep_filter_messages() {
 }
 
 #[test]
+fn show_json_broken_pipe_exits_clean() {
+    // A reader that hangs up mid-transcript (head, less quit, a lazy-load UI)
+    // must not make csess panic on the broken pipe — it should exit cleanly.
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    // >64KB of output so the child is still writing when we drop the read end
+    // (a single small write could fit the pipe buffer and finish before we hang up).
+    let mut lines = String::new();
+    for i in 0..1500 {
+        lines.push_str(&format!(
+            "{{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"message number {i} padded out with text to make each line reasonably long\"}}}}\n"
+        ));
+    }
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        lines,
+    )
+    .unwrap();
+
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin("csess"))
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // read a tiny prefix, then hang up by dropping the read end
+    {
+        let mut out = child.stdout.take().unwrap();
+        let mut buf = [0u8; 64];
+        let _ = out.read(&mut buf);
+    }
+
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "csess panicked on broken pipe: {stderr}"
+    );
+    assert!(
+        output.status.success(),
+        "expected clean exit on broken pipe, got {:?}",
+        output.status
+    );
+}
+
+#[test]
 fn show_no_match_exits_2() {
     let root = setup();
     Command::cargo_bin("csess")

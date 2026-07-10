@@ -21,6 +21,20 @@ fn main() {
     }
 }
 
+/// Print one line of program output to stdout, exiting cleanly if the reader
+/// hung up (`head`, `less` quit, a lazy-load UI that stops mid-transcript).
+/// Rust ignores SIGPIPE, so `println!` would otherwise panic on the broken pipe.
+fn print_out(s: &str) {
+    use std::io::Write;
+    if let Err(e) = writeln!(std::io::stdout(), "{s}") {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let now = Utc::now();
 
@@ -176,18 +190,18 @@ fn run(cli: Cli) -> Result<()> {
             .collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.session.last_active));
         if cli.json {
-            println!("{}", output::render_grep_json(&hits)?);
+            print_out(&output::render_grep_json(&hits)?);
         } else {
-            println!("{}", output::render_grep(&hits, now));
+            print_out(&output::render_grep(&hits, now));
         }
         return Ok(());
     }
 
     // 11. output
     if cli.json {
-        println!("{}", output::render_json(&sessions)?);
+        print_out(&output::render_json(&sessions)?);
     } else {
-        println!("{}", output::render_table(&sessions, now));
+        print_out(&output::render_table(&sessions, now));
     }
     Ok(())
 }
@@ -218,12 +232,9 @@ fn show_session(
         }
         [s] => {
             if json {
-                println!(
-                    "{}",
-                    output::render_transcript_json(s, limit, before, filter)?
-                );
+                print_out(&output::render_transcript_json(s, limit, before, filter)?);
             } else {
-                println!("{}", output::render_transcript(s, limit, before, filter)?);
+                print_out(&output::render_transcript(s, limit, before, filter)?);
             }
             Ok(())
         }

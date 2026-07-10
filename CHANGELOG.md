@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-07-10
+
+### Fixed
+- No longer panics with `failed printing to stdout: Broken pipe` when the reader
+  hangs up early (`csess --show … | head`, quitting `less`, or a lazy-load UI
+  that stops reading mid-transcript). Output now exits cleanly (status 0) on a
+  broken pipe instead of aborting with a Rust backtrace. Pre-existing since the
+  first release; affects all subcommands.
+
 ## [0.8.0] - 2026-07-10
 
 ### Added
