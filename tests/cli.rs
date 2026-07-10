@@ -65,7 +65,7 @@ fn json_output_is_valid() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["schema_version"], 2);
+    assert_eq!(v["schema_version"], 3);
     assert_eq!(v["sessions"][0]["name"], "Build the thing");
     assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
 }
@@ -107,9 +107,10 @@ fn show_json_has_messages_with_timestamps() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["schema_version"], 2);
+    assert_eq!(v["schema_version"], 3);
     assert_eq!(v["session_id"], "11111111-aaaa-bbbb-cccc-dddddddddddd");
     assert_eq!(v["messages"][0]["role"], "user");
+    assert_eq!(v["messages"][0]["entry_type"], "user");
     assert_eq!(v["messages"][0]["content"], "Build the thing");
     assert_eq!(v["messages"][0]["timestamp"], "2026-06-16T01:00:00Z");
 }
@@ -118,7 +119,7 @@ fn show_json_has_messages_with_timestamps() {
 fn show_json_passes_through_tool_result_sidecar() {
     // A tool_result user line carries a top-level `toolUseResult` sidecar
     // (structuredPatch for Edit). csess must pass it through verbatim on the
-    // message's `tool_result` field so a UI can render the diff.
+    // message's `tool_use_result` field so a UI can render the diff.
     let root = tempfile::tempdir().unwrap();
     let proj = root.path().join("-home-sibin-my-works-demo");
     fs::create_dir_all(&proj).unwrap();
@@ -146,9 +147,56 @@ fn show_json_passes_through_tool_result_sidecar() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    let patch = &v["messages"][0]["tool_result"]["structuredPatch"][0];
+    let patch = &v["messages"][0]["tool_use_result"]["structuredPatch"][0];
     assert_eq!(patch["newLines"], 2);
     assert_eq!(patch["lines"][1], "+new1");
+}
+
+#[test]
+fn show_json_passes_through_meta_and_user_type() {
+    // A genuine external turn + a skill-load isMeta echo + the resume pair. csess
+    // drops only the `<synthetic>` reply; both isMeta turns (skill echo AND the
+    // "Continue…" line) survive tagged is_meta:true, and userType passes through
+    // verbatim so a consumer classifies/suppresses them itself.
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    let lines = concat!(
+        "{\"type\":\"user\",\"userType\":\"external\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"real prompt\"}}\n",
+        "{\"type\":\"user\",\"isMeta\":true,\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:01:00.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Base directory for this skill: /x\"}]}}\n",
+        "{\"type\":\"user\",\"isMeta\":true,\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:02:00.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Continue from where you left off.\"}]}}\n",
+        "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:03:00.000Z\",\"message\":{\"role\":\"assistant\",\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"No response requested.\"}]}}\n",
+    );
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        lines,
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let msgs = v["messages"].as_array().unwrap();
+    // genuine turn + skill-load meta + "Continue…" meta survive; only the
+    // `<synthetic>` reply is dropped.
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[0]["is_meta"], false);
+    assert_eq!(msgs[0]["user_type"], "external");
+    assert_eq!(msgs[1]["is_meta"], true); // skill-load echo
+    assert_eq!(msgs[2]["is_meta"], true); // "Continue from where you left off."
 }
 
 #[test]

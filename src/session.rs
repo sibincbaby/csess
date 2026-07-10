@@ -107,7 +107,8 @@ pub fn parse_session(path: &Path) -> Result<Option<Session>> {
                     .get("isSidechain")
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
-                if first_prompt.is_none() && !is_sidechain {
+                let is_meta = v.get("isMeta").and_then(|b| b.as_bool()).unwrap_or(false);
+                if first_prompt.is_none() && !is_sidechain && !is_meta {
                     if let Some(text) = extract_user_text(&v) {
                         let t = text.trim();
                         if !t.is_empty() && !is_meta_text(t) {
@@ -178,16 +179,20 @@ fn extract_user_text(v: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// Synthetic resume placeholders Claude Code writes to the `.jsonl` itself on
-/// non-interactive resume (`isMeta:true` "Continue from where you left off." and
-/// the `model:"<synthetic>"` "No response requested." reply). The Claude UI hides
-/// these; csess matches that and drops them from transcripts and counts.
+/// The `model:"<synthetic>"` "No response requested." reply Claude Code writes to
+/// the `.jsonl` on non-interactive resume. It's a fake assistant turn (no real
+/// inference ran), identified by the `<synthetic>` model sentinel — reliable and
+/// language-independent, unlike matching the reply text.
+///
+/// Only this reply is dropped. Its paired "Continue from where you left off."
+/// user line carries `isMeta:true`, so it flows through like any other meta turn
+/// (skill-load / image-read / attachment echoes, `/loop` heartbeats) tagged
+/// `is_meta` for the consumer to suppress — csess no longer special-cases it.
 pub(crate) fn is_synthetic_entry(v: &serde_json::Value) -> bool {
-    v.get("isMeta").and_then(|b| b.as_bool()).unwrap_or(false)
-        || v.get("message")
-            .and_then(|m| m.get("model"))
-            .and_then(|m| m.as_str())
-            == Some("<synthetic>")
+    v.get("message")
+        .and_then(|m| m.get("model"))
+        .and_then(|m| m.as_str())
+        == Some("<synthetic>")
 }
 
 /// Heuristic: skip command/attachment/system meta messages when naming a session.
@@ -244,8 +249,36 @@ mod tests {
         .unwrap();
         let s = parse_session(&p).unwrap().unwrap();
         assert_eq!(s.name, "real prompt");
-        // only the two genuine messages are counted, synthetic pair dropped
-        assert_eq!(s.message_count, 2);
+        // real user + real assistant + the isMeta "Continue…" turn are counted;
+        // only the `<synthetic>` reply is dropped. The meta "Continue…" line is
+        // surfaced (tagged is_meta), so it counts but never wins the name.
+        assert_eq!(s.message_count, 3);
+    }
+
+    #[test]
+    fn parse_session_counts_non_resume_meta_turns() {
+        // A generic isMeta turn (e.g. a skill-load echo) is NOT the resume pair,
+        // so it's counted and surfaced — only "Continue..."/`<synthetic>` are dropped.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir
+            .path()
+            .join("eeeeeeee-0000-0000-0000-000000000000.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                "{\"type\":\"user\",\"cwd\":\"/x\",\"message\":{\"role\":\"user\",\"content\":\"real prompt\"}}\n",
+                "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Base directory for this skill: /home/x\"}]}}\n",
+                "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Continue from where you left off.\"}]}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"No response requested.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+        let s = parse_session(&p).unwrap().unwrap();
+        // real prompt + skill-load meta + "Continue…" meta all counted; only the
+        // `<synthetic>` reply is dropped.
+        assert_eq!(s.message_count, 3);
+        // no meta turn wins the name over a genuine prompt.
+        assert_eq!(s.name, "real prompt");
     }
 
     #[test]

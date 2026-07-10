@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-07-10
+
+### Added
+- `--show --json` (and `--grep --json`) now pass through more raw per-entry
+  fields on each message so a consumer can classify plumbing/subagent turns
+  itself instead of guessing from text prefixes: `is_meta` (`isMeta`),
+  `user_type` (`userType`, e.g. `"external"`), and `entry_type` (raw entry
+  `type`). All verbatim mirrors, no classification.
+
+### Changed
+- **Breaking (JSON):** `schema_version` bumped to `3`. Two existing fields were
+  renamed to match their raw JSONL keys: `sidechain` → `is_sidechain` and
+  `tool_result` → `tool_use_result`. `is_sidechain`/`is_meta` are now always
+  present booleans (previously `sidechain` was omitted when false).
+- `isMeta` turns (skill-load / image-read / attachment echoes, `/loop`
+  heartbeats, and the "Continue from where you left off." resume line) are no
+  longer dropped from `--show` or `message_count` — they surface tagged
+  `is_meta:true` for the consumer to suppress. The only entry still dropped is
+  the `model:"<synthetic>"` "No response requested." reply, identified by that
+  model sentinel rather than by matching English text (verified language-
+  independent across 400 local sessions). `message_count` grows for sessions
+  that contain meta turns.
+
 ## [0.7.0] - 2026-07-10
 
 ### Added

@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 
 /// Version of the --json contract. Bump on any breaking change to JSON shape
 /// (field rename/removal/retype). Additive fields don't require a bump.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The list `--json` payload: a version tag wrapping the session array.
 #[derive(Serialize)]
@@ -58,21 +58,38 @@ pub fn render_table(sessions: &[Session], now: DateTime<Utc>) -> String {
 /// One message in a session transcript, shaped for re-rendering a chat UI.
 /// `content` is the raw Anthropic content (a string, or the array of
 /// text/thinking/tool_use/tool_result blocks) exactly as Claude Code logged it.
+///
+/// The `is_meta`/`is_sidechain`/`user_type`/`entry_type`/`tool_use_result`
+/// fields are verbatim passthroughs of the raw JSONL entry keys — csess does no
+/// classification, so a consumer can suppress plumbing turns and attribute
+/// subagent turns itself.
 #[derive(Serialize)]
 pub struct Message {
+    /// csess's normalized side: "user" or "assistant".
     pub role: &'static str,
+    /// Raw entry-level `type`. Mirrors `role` today (--show only surfaces
+    /// user/assistant entries); passed through for a faithful contract.
+    pub entry_type: String,
     pub timestamp: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub sidechain: bool,
+    /// Raw `isMeta` — flags injected plumbing turns (skill-load / image-read /
+    /// attachment echoes). Only the synthetic resume pair is dropped upstream,
+    /// so genuine meta turns reach here tagged `true` for the consumer to suppress.
+    pub is_meta: bool,
+    /// Raw `isSidechain` — marks subagent (Task/Agent) turns.
+    pub is_sidechain: bool,
+    /// Raw `userType` (e.g. "external" for genuine human input). Absent when the
+    /// entry omits it (typically assistant turns).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_type: Option<String>,
     pub content: Value,
     /// Raw `toolUseResult` sidecar Claude Code logs alongside a tool_result
     /// message (`structuredPatch` for Edit/Write, `stdout`/`stderr` for Bash,
     /// etc). Passed through verbatim so a UI can render diffs/output; only
     /// present on tool-result-carrying user messages.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_result: Option<Value>,
+    pub tool_use_result: Option<Value>,
 }
 
 /// Full session object plus its messages, for `--show --json`.
@@ -147,17 +164,25 @@ fn collect_messages(
             .get("uuid")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
-        let sidechain = v
+        let is_meta = v.get("isMeta").and_then(|b| b.as_bool()).unwrap_or(false);
+        let is_sidechain = v
             .get("isSidechain")
             .and_then(|b| b.as_bool())
             .unwrap_or(false);
+        let user_type = v
+            .get("userType")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
         msgs.push(Message {
             role,
+            entry_type: role.to_string(),
             timestamp,
             uuid,
-            sidechain,
+            is_meta,
+            is_sidechain,
+            user_type,
             content,
-            tool_result: v.get("toolUseResult").cloned(),
+            tool_use_result: v.get("toolUseResult").cloned(),
         });
     }
     if let Some(r) = filter.role {
@@ -426,7 +451,7 @@ mod tests {
     fn json_contains_name() {
         let out = render_json(&[sample()]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["schema_version"], 2);
+        assert_eq!(v["schema_version"], 3);
         assert_eq!(v["sessions"][0]["name"], "Build the thing");
     }
 
