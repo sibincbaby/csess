@@ -30,13 +30,27 @@ pub struct Cli {
     #[arg(short = 's', long)]
     pub search: Option<String>,
 
-    /// Print the full transcript of one session (by id, short id, or name)
+    /// Only sessions whose Edit/Write tool calls touched a file path containing
+    /// this text (substring match; not applied with --show)
+    #[arg(long, value_name = "PATH")]
+    pub touched: Option<String>,
+
+    /// Print the full transcript of one session (by id, short id, or name), or a
+    /// comma-separated list of 2+ ids/short ids for a batch (exact ids only, no
+    /// name matching; --before isn't allowed with a batch)
     #[arg(long, value_name = "ID_OR_NAME")]
     pub show: Option<String>,
 
     /// With --show: only messages older than this message uuid (scroll-up cursor)
     #[arg(long, value_name = "UUID", requires = "show")]
     pub before: Option<String>,
+
+    /// With --show: after printing, keep running and stream new messages as
+    /// they're appended (polls ~500ms). Human output repeats the "## role"
+    /// blocks; --json switches to NDJSON (one compact message per line). Runs
+    /// until interrupted (Ctrl-C); not supported with a batch --show
+    #[arg(short = 'f', long, requires = "show")]
+    pub follow: bool,
 
     /// Only this role's messages (applies to --show and --grep)
     #[arg(long, value_enum, value_name = "ROLE")]
@@ -73,6 +87,12 @@ pub struct Cli {
     /// Session-list cursor: only sessions after this id in sort order (lazy-load next page)
     #[arg(long, value_name = "ID", conflicts_with = "show")]
     pub after: Option<String>,
+
+    /// Token usage (input/output/cache read/cache write) for sessions in scope,
+    /// grouped by model and by session — same scope as the default list
+    /// (period/since/until/search/sort/limit all apply)
+    #[arg(long, conflicts_with_all = ["show", "grep"])]
+    pub stats: bool,
 
     /// Machine-readable JSON output
     #[arg(long)]

@@ -65,7 +65,7 @@ fn json_output_is_valid() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["schema_version"], 3);
+    assert_eq!(v["schema_version"], 4);
     assert_eq!(v["sessions"][0]["name"], "Build the thing");
     assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
 }
@@ -107,7 +107,7 @@ fn show_json_has_messages_with_timestamps() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["schema_version"], 3);
+    assert_eq!(v["schema_version"], 4);
     assert_eq!(v["session_id"], "11111111-aaaa-bbbb-cccc-dddddddddddd");
     assert_eq!(v["messages"][0]["role"], "user");
     assert_eq!(v["messages"][0]["entry_type"], "user");
@@ -406,6 +406,447 @@ fn show_json_broken_pipe_exits_clean() {
 }
 
 #[test]
+fn show_batch_json_returns_transcripts_array() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"first session\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("22222222-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T02:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"second session\"}}\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111,22222222",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["schema_version"], 4);
+    let transcripts = v["transcripts"].as_array().unwrap();
+    assert_eq!(transcripts.len(), 2);
+    assert_eq!(transcripts[0]["messages"][0]["content"], "first session");
+    assert_eq!(transcripts[1]["messages"][0]["content"], "second session");
+}
+
+#[test]
+fn show_batch_human_separates_with_divider() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"first session\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("22222222-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T02:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"second session\"}}\n",
+    )
+    .unwrap();
+
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111,22222222",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("first session"))
+        .stdout(predicate::str::contains("second session"))
+        .stdout(predicate::str::contains("---"));
+}
+
+#[test]
+fn show_batch_rejects_before_cursor() {
+    let root = setup();
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111,22222222",
+            "--before",
+            "some-uuid",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--before"));
+}
+
+#[test]
+fn show_batch_unknown_id_exits_2() {
+    let root = setup();
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111,nosuchid",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn show_single_id_still_supports_fuzzy_name_match() {
+    // Regression guard: batch parsing must not disturb single-query name lookup.
+    let root = setup();
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "Build the",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Build the thing"));
+}
+
+#[test]
+fn stats_json_aggregates_tokens_by_model_and_session() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("22222222-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T02:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi again\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n",
+        ),
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--stats",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["totals"]["input_tokens"], 15);
+    assert_eq!(v["totals"]["output_tokens"], 27);
+    assert_eq!(v["by_model"]["claude-sonnet-5"]["input_tokens"], 15);
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn stats_since_filters_at_message_granularity() {
+    // A single session with one message far in the past (2020) and one from
+    // this file's actual write time (handled below) — the session-level
+    // last_active (file mtime, "now") must pass the --since check regardless
+    // (since is set comfortably in the past, well before "now"), but --stats
+    // --since must still only count the *message* that falls in the window,
+    // not the 2020 one.
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2020-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"old\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2020-01-01T00:00:00.000Z\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n",
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"recent\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T00:00:00.000Z\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":7,\"output_tokens\":7,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n",
+        ),
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--stats",
+            "--since",
+            "2024-01-01",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    // only the 2026 message's 7 tokens count, not the 2020 message's 1000
+    assert_eq!(v["totals"]["input_tokens"], 7);
+    assert_eq!(v["totals"]["output_tokens"], 7);
+}
+
+#[test]
+fn stats_conflicts_with_show_and_grep() {
+    let root = setup();
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--stats",
+            "--show",
+            "11111111",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--stats",
+            "--grep",
+            "x",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn touched_filters_sessions_by_edited_file() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"edit main\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/home/sibin/my-works/demo/src/main.rs\"}}]}}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("22222222-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T02:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"edit readme\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/home/sibin/my-works/demo/README.md\"}}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--touched",
+            "src/main.rs",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("edit main"))
+        .stdout(predicate::str::contains("edit readme").not());
+}
+
+#[test]
+fn show_json_includes_files_touched() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"edit main\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/home/sibin/my-works/demo/src/main.rs\"}}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let files = v["files_touched"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0], "/home/sibin/my-works/demo/src/main.rs");
+}
+
+#[test]
+fn follow_streams_new_messages_after_append() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    let session_path = proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl");
+    fs::write(
+        &session_path,
+        "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+    )
+    .unwrap();
+
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("csess"))
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111",
+            "--json",
+            "--follow",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // give the initial --show --json replay time to print before appending
+    std::thread::sleep(Duration::from_millis(200));
+
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&session_path)
+        .unwrap();
+    writeln!(
+        f,
+        "{{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:01:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"second\"}}}}"
+    )
+    .unwrap();
+    drop(f);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) if line.contains("\"content\":\"second\"") => {
+                found = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(found, "expected --follow to stream the appended message");
+}
+
+#[test]
+fn follow_rejects_batch_show() {
+    let root = setup();
+    Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111,22222222",
+            "--follow",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--follow"));
+}
+
+#[test]
+fn show_json_includes_tool_use_counts_and_bash_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/home/sibin/my-works/demo\",\"timestamp\":\"2026-06-16T01:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"run tests\"}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}}]}}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/home/sibin/my-works/demo\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/home/sibin/my-works/demo/src/main.rs\"}}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["tool_use_counts"]["Bash"], 1);
+    assert_eq!(v["tool_use_counts"]["Edit"], 1);
+    let bash_commands = v["bash_commands"].as_array().unwrap();
+    assert_eq!(bash_commands.len(), 1);
+    assert_eq!(bash_commands[0], "cargo test");
+}
+
+#[test]
 fn show_no_match_exits_2() {
     let root = setup();
     Command::cargo_bin("csess")
@@ -422,12 +863,123 @@ fn show_no_match_exits_2() {
 }
 
 #[test]
+fn show_no_match_json_returns_structured_error() {
+    let root = setup();
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "nope-no-such",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["schema_version"], 4);
+    assert_eq!(v["error"]["code"], "not_found");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("nope-no-such"));
+}
+
+#[test]
+fn show_ambiguous_json_lists_candidates() {
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("-home-sibin-my-works-demo");
+    fs::create_dir_all(&proj).unwrap();
+    seed(
+        root.path(),
+        "-home-sibin-my-works-demo",
+        "11111111-aaaa-bbbb-cccc-dddddddddddd.jsonl",
+        "/home/sibin/my-works/demo",
+        "Fix the login bug",
+    );
+    seed(
+        root.path(),
+        "-home-sibin-my-works-demo",
+        "22222222-aaaa-bbbb-cccc-dddddddddddd.jsonl",
+        "/home/sibin/my-works/demo",
+        "Fix the logout bug",
+    );
+
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "fix the",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["error"]["code"], "ambiguous");
+    let candidates = v["error"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+}
+
+#[test]
+fn show_batch_before_conflict_json_returns_invalid_args() {
+    let root = setup();
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/home/sibin/my-works/demo",
+            "--show",
+            "11111111,22222222",
+            "--before",
+            "some-uuid",
+            "--json",
+            "--projects-dir",
+            root.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["error"]["code"], "invalid_args");
+}
+
+#[test]
 fn missing_projects_dir_exits_2() {
     Command::cargo_bin("csess")
         .unwrap()
         .args(["/tmp/whatever", "--projects-dir", "/nonexistent/path/xyz"])
         .assert()
         .code(2);
+}
+
+#[test]
+fn missing_projects_dir_json_returns_structured_error() {
+    let out = Command::cargo_bin("csess")
+        .unwrap()
+        .args([
+            "/tmp/whatever",
+            "--json",
+            "--projects-dir",
+            "/nonexistent/path/xyz",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["error"]["code"], "no_session_dir");
 }
 
 #[test]

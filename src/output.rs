@@ -1,16 +1,81 @@
-use crate::session::Session;
+use crate::session::{Session, TokenUsage};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use comfy_table::presets::UTF8_BORDERS_ONLY;
 use comfy_table::Table;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 
 /// Version of the --json contract. Bump on any breaking change to JSON shape
-/// (field rename/removal/retype). Additive fields don't require a bump.
-pub const SCHEMA_VERSION: u32 = 3;
+/// (field rename/removal/retype) *or* to which entries surface at all — a
+/// consumer that exhaustively matches on `entry_type`, or caches/diffs
+/// `message_count`, breaks the same way a rename would. Additive fields with
+/// no behavior change don't require a bump.
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// One candidate in an `"ambiguous"` error — enough to retry with a longer id.
+#[derive(Serialize)]
+struct ErrorCandidate<'a> {
+    short: &'a str,
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidates: Option<Vec<ErrorCandidate<'a>>>,
+}
+
+#[derive(Serialize)]
+struct ErrorResult<'a> {
+    schema_version: u32,
+    error: ErrorBody<'a>,
+}
+
+/// Structured error for an application-level failure (no session dir, not
+/// found, invalid flag combo, or a generic bubbled-up error) — printed to
+/// stdout when `--json` is set, so a script parsing csess's stdout gets valid
+/// JSON on success *or* failure. `code` is a stable, switchable identifier;
+/// `message` is the same text the non-JSON path would print to stderr.
+pub fn render_error_json(code: &'static str, message: impl Into<String>) -> Result<String> {
+    Ok(serde_json::to_string_pretty(&ErrorResult {
+        schema_version: SCHEMA_VERSION,
+        error: ErrorBody {
+            code,
+            message: message.into(),
+            candidates: None,
+        },
+    })?)
+}
+
+/// Structured error for an ambiguous `--show` query/id — same as
+/// `render_error_json` but with `code:"ambiguous"` and the matching sessions
+/// listed under `candidates` so a caller can retry with a longer id.
+pub fn render_ambiguous_error_json(
+    message: impl Into<String>,
+    candidates: &[&Session],
+) -> Result<String> {
+    let candidates = candidates
+        .iter()
+        .map(|s| ErrorCandidate {
+            short: &s.short,
+            name: &s.name,
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&ErrorResult {
+        schema_version: SCHEMA_VERSION,
+        error: ErrorBody {
+            code: "ambiguous",
+            message: message.into(),
+            candidates: Some(candidates),
+        },
+    })?)
+}
 
 /// The list `--json` payload: a version tag wrapping the session array.
 #[derive(Serialize)]
@@ -67,8 +132,10 @@ pub fn render_table(sessions: &[Session], now: DateTime<Utc>) -> String {
 pub struct Message {
     /// csess's normalized side: "user" or "assistant".
     pub role: &'static str,
-    /// Raw entry-level `type`. Mirrors `role` today (--show only surfaces
-    /// user/assistant entries); passed through for a faithful contract.
+    /// Raw entry-level `type` — `"user"`/`"assistant"` normally, or
+    /// `"attachment"`/`"system"` for the two non-standard shapes `role`
+    /// normalizes to `"user"` (a queued follow-up typed mid-turn, or a local
+    /// slash command's echo/output).
     pub entry_type: String,
     pub timestamp: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,6 +170,13 @@ struct Transcript<'a> {
     git_branch: &'a str,
     version: &'a str,
     message_count: usize,
+    /// Distinct file paths this session's Edit/Write tool calls touched, in
+    /// first-seen order (see `session::tool_activity`).
+    files_touched: Vec<String>,
+    /// Tool name -> call count, e.g. `{"Bash": 30, "Edit": 13}`.
+    tool_use_counts: HashMap<String, usize>,
+    /// Every Bash call's command, in call order (not deduped).
+    bash_commands: Vec<String>,
     messages: Vec<Message>,
 }
 
@@ -117,6 +191,62 @@ pub struct MsgFilter<'a> {
 /// Collect a session's matching messages with no paging — for cross-session `--grep`.
 pub fn collect_filtered(path: &str, filter: MsgFilter) -> Result<Vec<Message>> {
     collect_messages(path, None, None, filter)
+}
+
+/// Parse one already-decoded JSONL entry into a `Message`, or `None` if it's not
+/// a real turn (unrecognized `type`, missing content, or the `<synthetic>` resume
+/// reply). Shared by the whole-file reader (`collect_messages`) and `--follow`'s
+/// incremental line-at-a-time reader (`poll_new_messages`), so both recognize
+/// the exact same shapes.
+fn line_to_message(v: &Value) -> Option<Message> {
+    let type_str = v.get("type").and_then(|t| t.as_str());
+    let (role, content) = match type_str {
+        Some("user") => (
+            "user",
+            v.get("message").and_then(|m| m.get("content")).cloned(),
+        ),
+        Some("assistant") => (
+            "assistant",
+            v.get("message").and_then(|m| m.get("content")).cloned(),
+        ),
+        Some("attachment") | Some("system") => {
+            ("user", crate::session::extra_user_content(v).cloned())
+        }
+        _ => return None,
+    };
+    let content = content?;
+    if crate::session::is_synthetic_entry(v) {
+        return None;
+    }
+    let timestamp = v
+        .get("timestamp")
+        .and_then(|x| x.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let uuid = v
+        .get("uuid")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let is_meta = v.get("isMeta").and_then(|b| b.as_bool()).unwrap_or(false);
+    let is_sidechain = v
+        .get("isSidechain")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let user_type = v
+        .get("userType")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Some(Message {
+        role,
+        entry_type: type_str.unwrap_or_default().to_string(),
+        timestamp,
+        uuid,
+        is_meta,
+        is_sidechain,
+        user_type,
+        content,
+        tool_use_result: v.get("toolUseResult").cloned(),
+    })
 }
 
 /// Walk the .jsonl and pull out user/assistant messages with their timestamps.
@@ -143,47 +273,9 @@ fn collect_messages(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let role = match v.get("type").and_then(|t| t.as_str()) {
-            Some("user") => "user",
-            Some("assistant") => "assistant",
-            _ => continue,
-        };
-        if crate::session::is_synthetic_entry(&v) {
-            continue;
+        if let Some(m) = line_to_message(&v) {
+            msgs.push(m);
         }
-        let content = match v.get("message").and_then(|m| m.get("content")) {
-            Some(c) => c.clone(),
-            None => continue,
-        };
-        let timestamp = v
-            .get("timestamp")
-            .and_then(|x| x.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc));
-        let uuid = v
-            .get("uuid")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
-        let is_meta = v.get("isMeta").and_then(|b| b.as_bool()).unwrap_or(false);
-        let is_sidechain = v
-            .get("isSidechain")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let user_type = v
-            .get("userType")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
-        msgs.push(Message {
-            role,
-            entry_type: role.to_string(),
-            timestamp,
-            uuid,
-            is_meta,
-            is_sidechain,
-            user_type,
-            content,
-            tool_use_result: v.get("toolUseResult").cloned(),
-        });
     }
     if let Some(r) = filter.role {
         msgs.retain(|m| m.role == r);
@@ -206,6 +298,62 @@ fn collect_messages(
     Ok(msgs)
 }
 
+/// Read whatever complete new lines have been appended to `path` since `*offset`,
+/// parse each into a `Message` (via `line_to_message`), advance `*offset` past
+/// exactly the complete lines consumed (a trailing partial line — the file mid-
+/// write — is left for the next poll), and apply `filter`. Used by `--follow`.
+pub fn poll_new_messages(path: &str, offset: &mut u64, filter: MsgFilter) -> Result<Vec<Message>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).with_context(|| format!("opening {path}"))?;
+    let len = file.metadata()?.len();
+    if len <= *offset {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .with_context(|| format!("reading {path}"))?;
+    let mut lines: Vec<&str> = buf.split('\n').collect();
+    lines.pop(); // trailing "" after the last '\n' (complete) or a partial line (incomplete) — either way, not yet consumed
+    let consumed: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
+    *offset += consumed;
+    let mut msgs: Vec<Message> = lines
+        .into_iter()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let v: Value = serde_json::from_str(line).ok()?;
+            line_to_message(&v)
+        })
+        .collect();
+    if let Some(r) = filter.role {
+        msgs.retain(|m| m.role == r);
+    }
+    if let Some(pat) = filter.grep {
+        let pat = pat.to_lowercase();
+        msgs.retain(|m| {
+            flatten_content(&m.content).is_some_and(|t| t.to_lowercase().contains(&pat))
+        });
+    }
+    Ok(msgs)
+}
+
+/// Format one message the same way `render_transcript` renders each turn, or
+/// `None` if it flattens to empty text (e.g. an image-only turn with no
+/// caption) — shared by the full replay and `--follow`'s incremental output.
+pub fn render_message_block(m: &Message) -> Option<String> {
+    let text = flatten_content(&m.content)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(match m.timestamp {
+        Some(ts) => format!("\n## {} · {}\n{}\n", m.role, ts.to_rfc3339(), text),
+        None => format!("\n## {}\n{}\n", m.role, text),
+    })
+}
+
 /// Full conversation transcript for a single session, header followed by each message.
 pub fn render_transcript(
     s: &Session,
@@ -220,23 +368,55 @@ pub fn render_transcript(
         out.push_str(&format!("created: {}\n", c.to_rfc3339()));
     }
     out.push_str(&format!("messages: {}\n", s.message_count));
+    let activity = crate::session::tool_activity(std::path::Path::new(&s.file_path))?;
+    if !activity.files_touched.is_empty() {
+        out.push_str(&format!(
+            "files touched: {}\n",
+            activity.files_touched.join(", ")
+        ));
+    }
+    if !activity.tool_use_counts.is_empty() {
+        let mut counts: Vec<(&String, &usize)> = activity.tool_use_counts.iter().collect();
+        counts.sort_by_key(|(name, _)| name.as_str());
+        let summary = counts
+            .iter()
+            .map(|(name, n)| format!("{name}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("tools used: {summary}\n"));
+    }
 
     for m in collect_messages(&s.file_path, limit, before, filter)? {
-        let text = match flatten_content(&m.content) {
-            Some(t) if !t.trim().is_empty() => t,
-            _ => continue,
-        };
-        match m.timestamp {
-            Some(ts) => out.push_str(&format!(
-                "\n## {} · {}\n{}\n",
-                m.role,
-                ts.to_rfc3339(),
-                text
-            )),
-            None => out.push_str(&format!("\n## {}\n{}\n", m.role, text)),
+        if let Some(block) = render_message_block(&m) {
+            out.push_str(&block);
         }
     }
     Ok(out)
+}
+
+/// Build one session's `Transcript` without serializing it — shared by the
+/// single-session and batch `--show --json` paths.
+fn build_transcript<'a>(
+    s: &'a Session,
+    limit: Option<usize>,
+    before: Option<&str>,
+    filter: MsgFilter,
+) -> Result<Transcript<'a>> {
+    let activity = crate::session::tool_activity(std::path::Path::new(&s.file_path))?;
+    Ok(Transcript {
+        schema_version: SCHEMA_VERSION,
+        session_id: &s.session_id,
+        name: &s.name,
+        cwd: &s.cwd,
+        created: s.created,
+        git_branch: &s.git_branch,
+        version: &s.version,
+        message_count: s.message_count,
+        files_touched: activity.files_touched,
+        tool_use_counts: activity.tool_use_counts,
+        bash_commands: activity.bash_commands,
+        messages: collect_messages(&s.file_path, limit, before, filter)?,
+    })
 }
 
 /// Structured JSON for a single session's transcript (session metadata + messages).
@@ -246,18 +426,52 @@ pub fn render_transcript_json(
     before: Option<&str>,
     filter: MsgFilter,
 ) -> Result<String> {
-    let t = Transcript {
+    Ok(serde_json::to_string_pretty(&build_transcript(
+        s, limit, before, filter,
+    )?)?)
+}
+
+/// `--show` with 2+ comma-separated ids: each session's transcript rendered in
+/// turn, separated by a divider — no new per-message rendering, just repeats
+/// `render_transcript` per session.
+pub fn render_transcript_batch(
+    sessions: &[&Session],
+    limit: Option<usize>,
+    before: Option<&str>,
+    filter: MsgFilter,
+) -> Result<String> {
+    let mut out = String::new();
+    for (i, s) in sessions.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n---\n\n");
+        }
+        out.push_str(&render_transcript(s, limit, before, filter)?);
+    }
+    Ok(out)
+}
+
+/// Wrapper for batch `--show --json`: `{"schema_version":N,"transcripts":[...]}`.
+#[derive(Serialize)]
+struct TranscriptBatch<'a> {
+    schema_version: u32,
+    transcripts: Vec<Transcript<'a>>,
+}
+
+/// Structured JSON for a batch `--show`: one `Transcript` per requested session.
+pub fn render_transcript_batch_json(
+    sessions: &[&Session],
+    limit: Option<usize>,
+    before: Option<&str>,
+    filter: MsgFilter,
+) -> Result<String> {
+    let transcripts = sessions
+        .iter()
+        .map(|s| build_transcript(s, limit, before, filter))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::to_string_pretty(&TranscriptBatch {
         schema_version: SCHEMA_VERSION,
-        session_id: &s.session_id,
-        name: &s.name,
-        cwd: &s.cwd,
-        created: s.created,
-        git_branch: &s.git_branch,
-        version: &s.version,
-        message_count: s.message_count,
-        messages: collect_messages(&s.file_path, limit, before, filter)?,
-    };
-    Ok(serde_json::to_string_pretty(&t)?)
+        transcripts,
+    })?)
 }
 
 /// A session plus its matching messages, for cross-session `--grep`.
@@ -319,6 +533,94 @@ pub fn render_grep_json(hits: &[SessionHits]) -> Result<String> {
     Ok(serde_json::to_string_pretty(&GrepResult {
         schema_version: SCHEMA_VERSION,
         matches,
+    })?)
+}
+
+/// One session's per-file usage (as returned by `session::token_usage`), paired
+/// with the session it belongs to — the input to both `--stats` renderers.
+pub struct SessionUsage<'a> {
+    pub session: &'a Session,
+    pub by_model: HashMap<String, TokenUsage>,
+}
+
+fn session_total(u: &SessionUsage) -> TokenUsage {
+    let mut total = TokenUsage::default();
+    for usage in u.by_model.values() {
+        total.add(usage);
+    }
+    total
+}
+
+/// Token usage, human view: one row per session plus a totals footer.
+pub fn render_stats_table(usages: &[SessionUsage]) -> String {
+    let mut table = Table::new();
+    table.load_preset(UTF8_BORDERS_ONLY);
+    table.set_header(vec![
+        "SHORT", "NAME", "INPUT", "OUTPUT", "CACHE W", "CACHE R",
+    ]);
+    let mut totals = TokenUsage::default();
+    for u in usages {
+        let s = session_total(u);
+        totals.add(&s);
+        table.add_row(vec![
+            u.session.short.clone(),
+            truncate(&u.session.name.replace('\n', " "), 50),
+            s.input_tokens.to_string(),
+            s.output_tokens.to_string(),
+            s.cache_creation_tokens.to_string(),
+            s.cache_read_tokens.to_string(),
+        ]);
+    }
+    format!(
+        "{table}\nTOTAL  input={} output={} cache_write={} cache_read={}  ({} sessions)",
+        totals.input_tokens,
+        totals.output_tokens,
+        totals.cache_creation_tokens,
+        totals.cache_read_tokens,
+        usages.len()
+    )
+}
+
+/// Token usage, JSON view.
+#[derive(Serialize)]
+struct SessionStats<'a> {
+    session_id: &'a str,
+    short: &'a str,
+    name: &'a str,
+    #[serde(flatten)]
+    usage: TokenUsage,
+}
+
+#[derive(Serialize)]
+struct StatsResult<'a> {
+    schema_version: u32,
+    totals: TokenUsage,
+    by_model: HashMap<String, TokenUsage>,
+    sessions: Vec<SessionStats<'a>>,
+}
+
+pub fn render_stats_json(usages: &[SessionUsage]) -> Result<String> {
+    let mut totals = TokenUsage::default();
+    let mut by_model: HashMap<String, TokenUsage> = HashMap::new();
+    let mut sessions = Vec::with_capacity(usages.len());
+    for u in usages {
+        let s = session_total(u);
+        totals.add(&s);
+        for (model, usage) in &u.by_model {
+            by_model.entry(model.clone()).or_default().add(usage);
+        }
+        sessions.push(SessionStats {
+            session_id: &u.session.session_id,
+            short: &u.session.short,
+            name: &u.session.name,
+            usage: s,
+        });
+    }
+    Ok(serde_json::to_string_pretty(&StatsResult {
+        schema_version: SCHEMA_VERSION,
+        totals,
+        by_model,
+        sessions,
     })?)
 }
 
@@ -448,10 +750,98 @@ mod tests {
     }
 
     #[test]
+    fn poll_new_messages_waits_for_a_complete_trailing_line() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("session.jsonl");
+        fs::write(
+            &p,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+        )
+        .unwrap();
+        let mut offset = fs::metadata(&p).unwrap().len();
+
+        // nothing new yet
+        let msgs =
+            poll_new_messages(p.to_str().unwrap(), &mut offset, MsgFilter::default()).unwrap();
+        assert!(msgs.is_empty());
+
+        // append a partial line (no trailing newline yet — file mid-write)
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            write!(f, "{{\"type\":\"user\",\"message\":{{\"role\":\"user\"").unwrap();
+        }
+        let msgs =
+            poll_new_messages(p.to_str().unwrap(), &mut offset, MsgFilter::default()).unwrap();
+        assert!(msgs.is_empty(), "must not consume an incomplete line");
+
+        // complete the line
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            writeln!(f, ",\"content\":\"second\"}}}}").unwrap();
+        }
+        let msgs =
+            poll_new_messages(p.to_str().unwrap(), &mut offset, MsgFilter::default()).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, serde_json::json!("second"));
+
+        // offset now sits exactly at EOF — nothing left to consume
+        let msgs =
+            poll_new_messages(p.to_str().unwrap(), &mut offset, MsgFilter::default()).unwrap();
+        assert!(msgs.is_empty());
+        assert_eq!(offset, fs::metadata(&p).unwrap().len());
+    }
+
+    #[test]
+    fn collect_filtered_surfaces_queued_command_and_local_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("session.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"real prompt\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"working on it\"}]}}\n",
+                "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"also fix the typo\"}}\n",
+                "{\"type\":\"system\",\"subtype\":\"local_command\",\"content\":\"<local-command-stdout>done</local-command-stdout>\"}\n",
+            ),
+        )
+        .unwrap();
+        let msgs = collect_filtered(p.to_str().unwrap(), MsgFilter::default()).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2].role, "user");
+        assert_eq!(msgs[2].entry_type, "attachment");
+        assert_eq!(msgs[2].content, serde_json::json!("also fix the typo"));
+        assert_eq!(msgs[3].role, "user");
+        assert_eq!(msgs[3].entry_type, "system");
+        assert_eq!(
+            msgs[3].content,
+            serde_json::json!("<local-command-stdout>done</local-command-stdout>")
+        );
+    }
+
+    #[test]
+    fn collect_filtered_ignores_other_attachment_and_system_subtypes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("session.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                "{\"type\":\"attachment\",\"attachment\":{\"type\":\"hook_success\",\"content\":\"OK\"}}\n",
+                "{\"type\":\"system\",\"subtype\":\"stop_hook_summary\",\"content\":\"ran 4 hooks\"}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            ),
+        )
+        .unwrap();
+        let msgs = collect_filtered(p.to_str().unwrap(), MsgFilter::default()).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, serde_json::json!("hi"));
+    }
+
+    #[test]
     fn json_contains_name() {
         let out = render_json(&[sample()]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["schema_version"], 3);
+        assert_eq!(v["schema_version"], 4);
         assert_eq!(v["sessions"][0]["name"], "Build the thing");
     }
 
