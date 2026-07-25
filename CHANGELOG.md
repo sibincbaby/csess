@@ -4,6 +4,62 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-07-25
+
+### Fixed
+- `--show`, `--json`, `--grep`, and `message_count` now recognize two
+  non-standard shapes Claude Code uses for genuine conversation turns that
+  were previously silently dropped: a follow-up typed while a turn was still
+  running (`{"type":"attachment","attachment":{"type":"queued_command",...}}`)
+  and a local slash command's invocation echo/output (`/resume`, `/context`,
+  etc — `{"type":"system","subtype":"local_command",...}`). Both now surface
+  as ordinary `role:"user"` messages.
+
+### Changed
+- **Breaking (JSON):** `schema_version` bumped to `4`. `entry_type` now
+  carries the real raw entry `type` (`"attachment"`/`"system"` for the two
+  shapes above) instead of always mirroring `role`. `message_count` grows for
+  sessions containing either shape.
+
+### Added
+- `--show <id1,id2,...>` — batch mode: a comma-separated list of 2+
+  ids/short-ids (exact match only, no fuzzy name lookup) renders as
+  `{"schema_version":4,"transcripts":[...]}` in JSON, or sequential blocks
+  separated by a divider in human output. A single id is unaffected —
+  fuzzy name matching still works exactly as before. `--before` isn't
+  allowed with a batch.
+- `--stats [--json]` — token usage (input/output/cache read/cache write)
+  grouped by model and by session, over the same discovery/filter scope as
+  the default list. `--since`/`--until`/`--period` are applied at *message*
+  granularity here, not just the session-level `last_active` used to pick
+  candidate sessions — so `--stats --period today` counts only today's
+  tokens instead of a whole session's history just because it's still
+  active today. No dollar-cost estimate: raw token counts only, since a
+  pricing table would need separate upkeep and a consumer already knows its
+  own rates.
+- `--touched <path>` filters the session list to sessions whose `Edit`/`Write`
+  tool calls touched a file path containing the given text. `--show`'s
+  output (human and `--json`) now also includes `files_touched` (distinct
+  edited/written paths), `tool_use_counts` (e.g. `{"Bash":30,"Edit":13}`),
+  and `bash_commands` (every `Bash` call's command, in call order, not
+  deduped).
+- `--follow`/`-f` — with `--show` (single session only, not a batch), keep
+  running after the initial replay and stream new messages as they're
+  appended to the session file (polls every ~500ms; no new dependency).
+  Human output repeats the same `## role` blocks; `--json` switches to
+  NDJSON (one compact message object per line, since a stream has no
+  closing bracket). Runs until interrupted (Ctrl-C) or the reader hangs up.
+- Structured JSON errors: application-level failures (`no_session_dir`,
+  `not_found`, `ambiguous`, `invalid_args`, and a generic `internal_error`
+  for a bubbled-up error) print
+  `{"schema_version":4,"error":{"code":"...","message":"..."}}` to **stdout**
+  when `--json` is set, instead of stderr prose — so a script parsing
+  csess's stdout gets valid JSON on success or failure. `ambiguous` includes
+  a `candidates` list (`short`/`name` per matching session) so a caller can
+  retry with a longer id. Non-JSON behavior is unchanged. Clap's own
+  argument-validation errors (e.g. conflicting flags) are unaffected — still
+  clap's standard text.
+
 ## [0.8.1] - 2026-07-10
 
 ### Fixed
