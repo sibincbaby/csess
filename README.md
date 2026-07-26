@@ -100,5 +100,10 @@ curl -fsSL https://raw.githubusercontent.com/sibincbaby/csess/main/SKILL.md \
 See [`SKILL.md`](./SKILL.md) for when and how an agent should call `csess`
 (prefer `--json`).
 
+## Architecture
+See [Architecture & Project Reference](./docs/architecture.md) for the full
+pipeline, module map, and the non-obvious design decisions (two-phase discovery,
+synthetic-entry handling, drift-free paging cursors, the JSON schema contract).
+
 ## License
 MIT © Sibin C Baby
