@@ -37,9 +37,15 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// Encode a real path the way Claude names project dirs: `/` -> `-`.
+/// Encode a real path the way Claude names project dirs: every
+/// non-alphanumeric char becomes `-` (so `/home/x/.fob` -> `-home-x--fob`).
+/// Only mapping `/` missed dotted dirs: the per-folder query built
+/// `-home-x-.fob` and matched nothing.
 pub fn encode_path(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "-")
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// Loose pre-filter on encoded directory names. Recursive includes children.
@@ -76,6 +82,11 @@ mod tests {
         assert_eq!(
             encode_path(Path::new("/home/sibin/my-works")),
             "-home-sibin-my-works"
+        );
+        // dots flatten too — Claude names /home/x/.fob/a as -home-x--fob-a
+        assert_eq!(
+            encode_path(Path::new("/home/sibin/.fob/assistant")),
+            "-home-sibin--fob-assistant"
         );
     }
 
